@@ -183,6 +183,23 @@ async def list_collection(
         "total_pages": (total + limit - 1) // limit,
     }
 
+def combine_query_filters(query: dict, search_filters: list[dict]) -> dict:
+    if not search_filters:
+        return query
+    search_query = {"$or": search_filters}
+    if not query:
+        return search_query
+    return {"$and": [query, search_query]}
+
+async def matching_show_ids(search: Optional[str]) -> list[str]:
+    if not search or not search.strip():
+        return []
+    cursor = db.shows.find(
+        {"name": {"$regex": re.escape(search.strip()), "$options": "i"}},
+        {"_id": 0, "id": 1},
+    )
+    return [show["id"] for show in await cursor.to_list(100000)]
+
 def normalize_created_at(result):
     items = result["items"] if isinstance(result, dict) else result
     for item in items:
@@ -337,8 +354,10 @@ async def get_shows(
     page: Optional[int] = Query(None, ge=1),
     limit: Optional[int] = Query(None, ge=1, le=MAX_PAGE_SIZE),
     search: Optional[str] = Query(None, max_length=100),
+    ids: Optional[List[str]] = None,
 ):
-    shows = await list_collection(db.shows, {}, page, limit, search, "name")
+    query = {"id": {"$in": ids}} if ids else {}
+    shows = await list_collection(db.shows, query, page, limit, search, "name")
     return normalize_created_at(shows)
 
 @api_router.get(
@@ -463,9 +482,29 @@ async def get_seasons(
     page: Optional[int] = Query(None, ge=1),
     limit: Optional[int] = Query(None, ge=1, le=MAX_PAGE_SIZE),
     search: Optional[str] = Query(None, max_length=100),
+    ids: Optional[List[str]] = None,
+    season_number: Optional[int] = None,
 ):
-    query = {"show_id": show_id} if show_id else {}
-    seasons = await list_collection(db.seasons, query, page, limit, search, "name")
+    query = {}
+    if show_id:
+        query["show_id"] = show_id
+    if ids:
+        query["id"] = {"$in": ids}
+    if season_number is not None:
+        query["season_number"] = season_number
+    search_filters = []
+    if search and search.strip():
+        pattern = {"$regex": re.escape(search.strip()), "$options": "i"}
+        search_filters.append({"name": pattern})
+        show_ids = await matching_show_ids(search)
+        if show_ids:
+            search_filters.append({"show_id": {"$in": show_ids}})
+    seasons = await list_collection(
+        db.seasons,
+        combine_query_filters(query, search_filters),
+        page,
+        limit,
+    )
     return normalize_created_at(seasons)
 
 @api_router.put("/seasons/{season_id}", response_model=Season)
@@ -509,14 +548,27 @@ async def get_episodes(
     page: Optional[int] = Query(None, ge=1),
     limit: Optional[int] = Query(None, ge=1, le=MAX_PAGE_SIZE),
     search: Optional[str] = Query(None, max_length=100),
+    ids: Optional[List[str]] = None,
+    episode_number: Optional[int] = None,
 ):
     query = {}
     if season_id:
         query["season_id"] = season_id
     if show_id:
         query["show_id"] = show_id
+    if ids:
+        query["id"] = {"$in": ids}
+    if episode_number is not None:
+        query["episode_number"] = episode_number
+    search_filters = []
+    if search and search.strip():
+        pattern = {"$regex": re.escape(search.strip()), "$options": "i"}
+        search_filters.append({"title": pattern})
+        show_ids = await matching_show_ids(search)
+        if show_ids:
+            search_filters.append({"show_id": {"$in": show_ids}})
     episodes = await list_collection(
-        db.episodes, query, page, limit, search, "title"
+        db.episodes, combine_query_filters(query, search_filters), page, limit
     )
     return normalize_created_at(episodes)
 
@@ -607,10 +659,22 @@ async def get_movies(
     page: Optional[int] = Query(None, ge=1),
     limit: Optional[int] = Query(None, ge=1, le=MAX_PAGE_SIZE),
     search: Optional[str] = Query(None, max_length=100),
+    ids: Optional[List[str]] = None,
 ):
-    query = {"show_id": show_id} if show_id else {}
+    query = {}
+    if show_id:
+        query["show_id"] = show_id
+    if ids:
+        query["id"] = {"$in": ids}
+    search_filters = []
+    if search and search.strip():
+        pattern = {"$regex": re.escape(search.strip()), "$options": "i"}
+        search_filters.append({"title": pattern})
+        show_ids = await matching_show_ids(search)
+        if show_ids:
+            search_filters.append({"show_id": {"$in": show_ids}})
     result = await list_collection(
-        db.movies, query, page, limit, search, "title"
+        db.movies, combine_query_filters(query, search_filters), page, limit
     )
     is_paginated = isinstance(result, dict)
     raw_movies = result["items"] if is_paginated else result

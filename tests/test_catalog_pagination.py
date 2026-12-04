@@ -37,29 +37,37 @@ class FakeCollection:
     def __init__(self, documents):
         self.documents = documents
 
-    def _matching(self, query):
-        matches = []
-        for document in self.documents:
-            matched = True
-            for field, expected in query.items():
-                actual = document.get(field)
-                if isinstance(expected, dict) and "$regex" in expected:
-                    import re
+    def _matches(self, document, query):
+        for field, expected in query.items():
+            if field == "$and":
+                if not all(self._matches(document, clause) for clause in expected):
+                    return False
+                continue
+            if field == "$or":
+                if not any(self._matches(document, clause) for clause in expected):
+                    return False
+                continue
 
-                    flags = re.IGNORECASE if expected.get("$options") == "i" else 0
-                    if not re.search(expected["$regex"], actual or "", flags):
-                        matched = False
-                        break
-                elif isinstance(expected, dict) and "$in" in expected:
-                    if actual not in expected["$in"]:
-                        matched = False
-                        break
-                elif actual != expected:
-                    matched = False
-                    break
-            if matched:
-                matches.append(document.copy())
-        return matches
+            actual = document.get(field)
+            if isinstance(expected, dict) and "$regex" in expected:
+                import re
+
+                flags = re.IGNORECASE if expected.get("$options") == "i" else 0
+                if not re.search(expected["$regex"], actual or "", flags):
+                    return False
+            elif isinstance(expected, dict) and "$in" in expected:
+                if actual not in expected["$in"]:
+                    return False
+            elif actual != expected:
+                return False
+        return True
+
+    def _matching(self, query):
+        return [
+            document.copy()
+            for document in self.documents
+            if self._matches(document, query)
+        ]
 
     async def count_documents(self, query):
         return len(self._matching(query))
@@ -214,10 +222,18 @@ def test_season_filters_are_combined_with_pagination(monkeypatch):
             "created_at": "2024-01-01T00:00:00+00:00",
         }
         for number, (show_id, name) in enumerate(
-            [("show-a", "Part One"), ("show-a", "Part Two"), ("show-b", "Part Three")]
+            [("show-a", "Part One"), ("show-a", "Part Two"), ("show-b", "Part Three")],
+            start=1,
         )
     ]
-    monkeypatch.setattr(api, "db", SimpleNamespace(seasons=FakeCollection(seasons)))
+    monkeypatch.setattr(
+        api,
+        "db",
+        SimpleNamespace(
+            seasons=FakeCollection(seasons),
+            shows=FakeCollection([{"id": "show-a", "name": "Alpha"}, {"id": "show-b", "name": "Beta"}]),
+        ),
+    )
 
     result = asyncio.run(
         api.get_seasons(
@@ -228,6 +244,17 @@ def test_season_filters_are_combined_with_pagination(monkeypatch):
     assert result["total"] == 2
     assert result["total_pages"] == 2
     assert [season["show_id"] for season in result["items"]] == ["show-a"]
+    duplicate_lookup = asyncio.run(
+        api.get_seasons(
+            show_id="show-a",
+            page=None,
+            limit=None,
+            search=None,
+            ids=None,
+            season_number=2,
+        )
+    )
+    assert [season["id"] for season in duplicate_lookup] == ["season-2"]
 
 
 def test_episode_filters_and_movie_search_are_paginated(monkeypatch):
@@ -258,6 +285,7 @@ def test_episode_filters_and_movie_search_are_paginated(monkeypatch):
         SimpleNamespace(
             episodes=FakeCollection(episodes),
             movies=FakeCollection(movies),
+            shows=FakeCollection([]),
         ),
     )
 
@@ -278,11 +306,73 @@ def test_episode_filters_and_movie_search_are_paginated(monkeypatch):
             search="beta",
         )
     )
+    duplicate_lookup = asyncio.run(
+        api.get_episodes(
+            season_id="season-a",
+            show_id="show-a",
+            page=None,
+            limit=None,
+            search=None,
+            ids=None,
+            episode_number=2,
+        )
+    )
 
     assert episode_result["total"] == 3
     assert [episode["id"] for episode in episode_result["items"]] == ["episode-3"]
+    assert [episode["id"] for episode in duplicate_lookup] == ["episode-2"]
     assert movie_result["total"] == 1
     assert [movie.id for movie in movie_result["items"]] == ["movie-1"]
+
+def test_admin_search_matches_related_show_names_and_id_lookups(monkeypatch):
+    shows = FakeCollection([{"id": "show-a", "name": "Alpha Series"}])
+    seasons = FakeCollection([
+        {"id": "season-a", "show_id": "show-a", "season_number": 1, "name": "Season One"}
+    ])
+    episodes = FakeCollection([
+        {
+            "id": "episode-a",
+            "show_id": "show-a",
+            "season_id": "season-a",
+            "episode_number": 1,
+            "title": "Pilot",
+            "video_url": "https://example.test/episode",
+        }
+    ])
+    movies = FakeCollection([
+        {
+            "id": "movie-a",
+            "show_id": "show-a",
+            "title": "Feature",
+            "video_url": "https://example.test/movie",
+        }
+    ])
+    monkeypatch.setattr(
+        api,
+        "db",
+        SimpleNamespace(shows=shows, seasons=seasons, episodes=episodes, movies=movies),
+    )
+
+    season_result = asyncio.run(
+        api.get_seasons(show_id=None, page=1, limit=9, search="alpha", ids=None, season_number=None)
+    )
+    episode_result = asyncio.run(
+        api.get_episodes(
+            season_id=None, show_id=None, page=1, limit=9, search="alpha",
+            ids=None, episode_number=None,
+        )
+    )
+    movie_result = asyncio.run(
+        api.get_movies(show_id=None, page=1, limit=9, search="alpha", ids=None)
+    )
+    id_result = asyncio.run(
+        api.get_shows(page=None, limit=None, search=None, ids=["show-a"])
+    )
+
+    assert [item["id"] for item in season_result["items"]] == ["season-a"]
+    assert [item["id"] for item in episode_result["items"]] == ["episode-a"]
+    assert [item.id for item in movie_result["items"]] == ["movie-a"]
+    assert [item["id"] for item in id_result] == ["show-a"]
 
 
 def test_openapi_documents_page_bounds_and_limit_cap():
