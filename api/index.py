@@ -1,14 +1,16 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, status
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Query, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 import os
 import logging
+import asyncio
 from pathlib import Path
 from pydantic import BaseModel, Field, ConfigDict
-from typing import List, Optional
+from typing import Generic, List, Optional, TypeVar, Union
 import uuid
+import re
 from datetime import datetime, timezone, timedelta
 import jwt
 from passlib.context import CryptContext
@@ -48,6 +50,15 @@ class AdminChangePassword(BaseModel):
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
+
+T = TypeVar("T")
+
+class PaginatedResponse(BaseModel, Generic[T]):
+    items: List[T]
+    page: int
+    limit: int
+    total: int
+    total_pages: int
 
 class Show(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -133,6 +144,83 @@ class WatchProgressUpdate(BaseModel):
     user_session: str
     episode_id: str
     progress: float
+
+DEFAULT_PAGE_SIZE = 20
+MAX_PAGE_SIZE = 100
+
+async def list_collection(
+    collection,
+    query: dict,
+    page: Optional[int],
+    limit: Optional[int],
+    search: Optional[str] = None,
+    search_field: Optional[str] = None,
+):
+    if search and search_field:
+        query = {
+            **query,
+            search_field: {"$regex": re.escape(search.strip()), "$options": "i"},
+        }
+
+    if page is None and limit is None:
+        return await collection.find(query, {"_id": 0}).to_list(100000)
+
+    page = page or 1
+    limit = limit or DEFAULT_PAGE_SIZE
+    total = await collection.count_documents(query)
+    items = await (
+        collection.find(query, {"_id": 0})
+        .sort("id", 1)
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .to_list(length=limit)
+    )
+    return {
+        "items": items,
+        "page": page,
+        "limit": limit,
+        "total": total,
+        "total_pages": (total + limit - 1) // limit,
+    }
+
+def normalize_created_at(result):
+    items = result["items"] if isinstance(result, dict) else result
+    for item in items:
+        if isinstance(item.get("created_at"), str):
+            item["created_at"] = datetime.fromisoformat(item["created_at"])
+    return result
+
+def catalog_source_indices(start: int, end: int, show_total: int, movie_total: int):
+    show_indices = []
+    movie_indices = []
+    paired_count = min(show_total, movie_total)
+
+    for catalog_index in range(start, end):
+        if catalog_index < paired_count * 2:
+            source_index = catalog_index // 2
+            if catalog_index % 2 == 0:
+                show_indices.append(source_index)
+            else:
+                movie_indices.append(source_index)
+        elif show_total > movie_total:
+            show_indices.append(movie_total + catalog_index - paired_count * 2)
+        else:
+            movie_indices.append(show_total + catalog_index - paired_count * 2)
+
+    return show_indices, movie_indices
+
+async def fetch_catalog_range(collection, query: dict, indices: List[int]):
+    if not indices:
+        return []
+
+    start = indices[0]
+    return await (
+        collection.find(query, {"_id": 0})
+        .sort([("created_at", -1), ("id", 1)])
+        .skip(start)
+        .limit(len(indices))
+        .to_list(length=len(indices))
+    )
 
 # ============ Auth Helper Functions ============
 
@@ -241,13 +329,82 @@ async def create_show(show: ShowCreate, current_admin: str = Depends(get_current
     await db.shows.insert_one(doc)
     return show_obj
 
-@api_router.get("/shows", response_model=List[Show])
-async def get_shows():
-    shows = await db.shows.find({}, {"_id": 0}).to_list(100000)
-    for show in shows:
-        if isinstance(show['created_at'], str):
-            show['created_at'] = datetime.fromisoformat(show['created_at'])
-    return shows
+@api_router.get(
+    "/shows",
+    response_model=Union[List[Show], PaginatedResponse[Show]],
+)
+async def get_shows(
+    page: Optional[int] = Query(None, ge=1),
+    limit: Optional[int] = Query(None, ge=1, le=MAX_PAGE_SIZE),
+    search: Optional[str] = Query(None, max_length=100),
+):
+    shows = await list_collection(db.shows, {}, page, limit, search, "name")
+    return normalize_created_at(shows)
+
+@api_router.get(
+    "/catalog",
+    response_model=PaginatedResponse[dict],
+)
+async def get_catalog(
+    page: int = Query(1, ge=1),
+    limit: int = Query(12, ge=1, le=MAX_PAGE_SIZE),
+    search: Optional[str] = Query(None, max_length=100),
+):
+    eligible_show_ids = await db.seasons.distinct("show_id")
+    show_query = {"id": {"$in": eligible_show_ids}}
+    movie_query = {}
+    if search and search.strip():
+        search_pattern = {"$regex": re.escape(search.strip()), "$options": "i"}
+        show_query["name"] = search_pattern
+        movie_query["title"] = search_pattern
+
+    show_total, movie_total = await asyncio.gather(
+        db.shows.count_documents(show_query),
+        db.movies.count_documents(movie_query),
+    )
+    total = show_total + movie_total
+    offset = (page - 1) * limit
+    end = min(offset + limit, total)
+    show_indices, movie_indices = catalog_source_indices(
+        offset, end, show_total, movie_total
+    )
+    shows, movies = await asyncio.gather(
+        fetch_catalog_range(db.shows, show_query, show_indices),
+        fetch_catalog_range(db.movies, movie_query, movie_indices),
+    )
+
+    show_by_index = dict(zip(show_indices, shows))
+    movie_by_index = dict(zip(movie_indices, movies))
+    items = []
+    for catalog_index in range(offset, end):
+        if catalog_index < min(show_total, movie_total) * 2:
+            source_index = catalog_index // 2
+            item = (
+                show_by_index[source_index]
+                if catalog_index % 2 == 0
+                else movie_by_index[source_index]
+            )
+            content_type = "show" if catalog_index % 2 == 0 else "movie"
+        elif show_total > movie_total:
+            source_index = movie_total + catalog_index - min(show_total, movie_total) * 2
+            item = show_by_index[source_index]
+            content_type = "show"
+        else:
+            source_index = show_total + catalog_index - min(show_total, movie_total) * 2
+            item = movie_by_index[source_index]
+            content_type = "movie"
+
+        if isinstance(item.get("created_at"), str):
+            item["created_at"] = datetime.fromisoformat(item["created_at"])
+        items.append({**item, "contentType": content_type})
+
+    return {
+        "items": items,
+        "page": page,
+        "limit": limit,
+        "total": total,
+        "total_pages": (total + limit - 1) // limit,
+    }
 
 @api_router.get("/shows/{show_id}", response_model=Show)
 async def get_show(show_id: str):
@@ -297,14 +454,19 @@ async def create_season(season: SeasonCreate, current_admin: str = Depends(get_c
     await db.seasons.insert_one(doc)
     return season_obj
 
-@api_router.get("/seasons", response_model=List[Season])
-async def get_seasons(show_id: Optional[str] = None):
+@api_router.get(
+    "/seasons",
+    response_model=Union[List[Season], PaginatedResponse[Season]],
+)
+async def get_seasons(
+    show_id: Optional[str] = None,
+    page: Optional[int] = Query(None, ge=1),
+    limit: Optional[int] = Query(None, ge=1, le=MAX_PAGE_SIZE),
+    search: Optional[str] = Query(None, max_length=100),
+):
     query = {"show_id": show_id} if show_id else {}
-    seasons = await db.seasons.find(query, {"_id": 0}).to_list(100000)
-    for season in seasons:
-        if isinstance(season['created_at'], str):
-            season['created_at'] = datetime.fromisoformat(season['created_at'])
-    return seasons
+    seasons = await list_collection(db.seasons, query, page, limit, search, "name")
+    return normalize_created_at(seasons)
 
 @api_router.put("/seasons/{season_id}", response_model=Season)
 async def update_season(season_id: str, season_update: SeasonCreate, current_admin: str = Depends(get_current_admin)):
@@ -337,22 +499,59 @@ async def create_episode(episode: EpisodeCreate, current_admin: str = Depends(ge
     await db.episodes.insert_one(doc)
     return episode_obj
 
-@api_router.get("/episodes", response_model=List[Episode])
-async def get_episodes(season_id: Optional[str] = None, show_id: Optional[str] = None):
+@api_router.get(
+    "/episodes",
+    response_model=Union[List[Episode], PaginatedResponse[Episode]],
+)
+async def get_episodes(
+    season_id: Optional[str] = None,
+    show_id: Optional[str] = None,
+    page: Optional[int] = Query(None, ge=1),
+    limit: Optional[int] = Query(None, ge=1, le=MAX_PAGE_SIZE),
+    search: Optional[str] = Query(None, max_length=100),
+):
     query = {}
     if season_id:
         query["season_id"] = season_id
     if show_id:
         query["show_id"] = show_id
-    episodes = await db.episodes.find(query, {"_id": 0}).to_list(100000)
-    for episode in episodes:
-        if isinstance(episode['created_at'], str):
-            episode['created_at'] = datetime.fromisoformat(episode['created_at'])
-    return episodes
+    episodes = await list_collection(
+        db.episodes, query, page, limit, search, "title"
+    )
+    return normalize_created_at(episodes)
 
 @api_router.get("/episodes/{episode_id}", response_model=Episode)
 async def get_episode(episode_id: str):
     episode = await db.episodes.find_one({"id": episode_id}, {"_id": 0})
+    if not episode:
+        import re
+        match = re.match(r'^(.*)-(\d+)x(\d+)$', episode_id)
+        if match:
+            show_slug = match.group(1)
+            season_num = int(match.group(2))
+            episode_num = int(match.group(3))
+            
+            shows = await db.shows.find({}, {"_id": 0}).to_list(100000)
+            target_show = None
+            for s in shows:
+                if slugify(s.get('name', '')) == show_slug:
+                    target_show = s
+                    break
+            
+            if target_show:
+                seasons = await db.seasons.find({"show_id": target_show["id"]}, {"_id": 0}).to_list(100000)
+                target_season = None
+                for s in seasons:
+                    if s.get("season_number") == season_num:
+                        target_season = s
+                        break
+                
+                if target_season:
+                    episode = await db.episodes.find_one({
+                        "season_id": target_season["id"],
+                        "episode_number": episode_num
+                    }, {"_id": 0})
+                    
     if not episode:
         raise HTTPException(status_code=404, detail="Episode not found")
     if isinstance(episode['created_at'], str):
@@ -399,10 +598,22 @@ async def create_movie(movie: MovieCreate, current_admin: str = Depends(get_curr
 #         if isinstance(movie['created_at'], str):
 #             movie['created_at'] = datetime.fromisoformat(movie['created_at'])
 #     return movies
-@api_router.get("/movies", response_model=List[Movie])
-async def get_movies(show_id: Optional[str] = None):
+@api_router.get(
+    "/movies",
+    response_model=Union[List[Movie], PaginatedResponse[Movie]],
+)
+async def get_movies(
+    show_id: Optional[str] = None,
+    page: Optional[int] = Query(None, ge=1),
+    limit: Optional[int] = Query(None, ge=1, le=MAX_PAGE_SIZE),
+    search: Optional[str] = Query(None, max_length=100),
+):
     query = {"show_id": show_id} if show_id else {}
-    raw_movies = await db.movies.find(query, {"_id": 0}).to_list(100000)
+    result = await list_collection(
+        db.movies, query, page, limit, search, "title"
+    )
+    is_paginated = isinstance(result, dict)
+    raw_movies = result["items"] if is_paginated else result
 
     movies = []
     for movie in raw_movies:
@@ -419,6 +630,9 @@ async def get_movies(show_id: Optional[str] = None):
             print("Movie parse error:", movie, e)
             continue  # skip malformed entries
 
+    if is_paginated:
+        result["items"] = movies
+        return result
     return movies
 
 
