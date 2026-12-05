@@ -49,6 +49,18 @@ class FakeCollection:
                 continue
 
             actual = document.get(field)
+            if isinstance(expected, dict) and "$lt" in expected:
+                if actual is None or actual >= expected["$lt"]:
+                    return False
+                continue
+            if isinstance(expected, dict) and "$gt" in expected:
+                if actual is None or actual <= expected["$gt"]:
+                    return False
+                continue
+            if isinstance(expected, dict) and "$ne" in expected:
+                if actual == expected["$ne"]:
+                    return False
+                continue
             if isinstance(expected, dict) and "$regex" in expected:
                 import re
 
@@ -81,6 +93,10 @@ class FakeCollection:
 
     def find(self, query, projection):
         return FakeCursor(self._matching(query))
+
+    async def find_one(self, query, projection):
+        matches = self._matching(query)
+        return matches[0] if matches else None
 
 
 def test_unpaginated_shows_preserve_list_response(monkeypatch):
@@ -373,6 +389,170 @@ def test_admin_search_matches_related_show_names_and_id_lookups(monkeypatch):
     assert [item["id"] for item in episode_result["items"]] == ["episode-a"]
     assert [item.id for item in movie_result["items"]] == ["movie-a"]
     assert [item["id"] for item in id_result] == ["show-a"]
+
+def test_show_details_paginates_selected_season_without_video_urls(monkeypatch):
+    shows = FakeCollection([{
+        "id": "show-a",
+        "name": "Alpha Series",
+        "created_at": "2024-01-01T00:00:00+00:00",
+    }])
+    seasons = FakeCollection([
+        {"id": "season-1", "show_id": "show-a", "season_number": 1, "name": "One"},
+        {"id": "season-2", "show_id": "show-a", "season_number": 2, "name": "Two"},
+    ])
+    episodes = FakeCollection([
+        {
+            "id": "episode-1",
+            "show_id": "show-a",
+            "season_id": "season-1",
+            "episode_number": 1,
+            "title": "Pilot",
+            "video_url": "https://private.test/pilot",
+        },
+        {
+            "id": "episode-2",
+            "show_id": "show-a",
+            "season_id": "season-1",
+            "episode_number": 2,
+            "title": "Second",
+            "video_url": "https://private.test/second",
+        },
+    ])
+    monkeypatch.setattr(
+        api,
+        "db",
+        SimpleNamespace(shows=shows, seasons=seasons, episodes=episodes),
+    )
+
+    result = asyncio.run(
+        api.get_show_details(
+            show_id="alpha-series",
+            season_id="season-1",
+            page=1,
+            limit=1,
+        )
+    )
+
+    assert result["season_count"] == 2
+    assert result["active_season"]["id"] == "season-1"
+    assert result["episodes"]["total"] == 2
+    assert result["episodes"]["items"][0]["title"] == "Pilot"
+    assert "video_url" not in result["episodes"]["items"][0]
+
+
+def test_movie_and_episode_player_resolve_only_required_media(monkeypatch):
+    shows = FakeCollection([{"id": "show-a", "name": "Alpha Series"}])
+    seasons = FakeCollection([
+        {"id": "season-1", "show_id": "show-a", "season_number": 1}
+    ])
+    episodes = FakeCollection([
+        {
+            "id": "episode-1",
+            "show_id": "show-a",
+            "season_id": "season-1",
+            "episode_number": 1,
+            "title": "Pilot",
+            "video_url": "https://private.test/pilot",
+        },
+        {
+            "id": "episode-2",
+            "show_id": "show-a",
+            "season_id": "season-1",
+            "episode_number": 2,
+            "title": "Second",
+            "video_url": "https://private.test/second",
+        },
+    ])
+    movies = FakeCollection([{
+        "id": "movie-a",
+        "show_id": "show-a",
+        "title": "Alpha Movie",
+        "video_url": "https://private.test/movie",
+    }])
+    watch_progress = FakeCollection([])
+    monkeypatch.setattr(
+        api,
+        "db",
+        SimpleNamespace(
+            shows=shows,
+            seasons=seasons,
+            episodes=episodes,
+            movies=movies,
+            watch_progress=watch_progress,
+        ),
+    )
+
+    episode_result = asyncio.run(
+        api.get_episode_player(
+            show_slug="alpha-series",
+            season_episode="1x1",
+            user_session=None,
+        )
+    )
+    movie_result = asyncio.run(
+        api.get_movie_player(
+            movie_slug="alpha-movie",
+            user_session=None,
+        )
+    )
+
+    assert episode_result["episode"]["id"] == "episode-1"
+    assert episode_result["next_episode"]["id"] == "episode-2"
+    assert episode_result["previous_episode"] is None
+    assert movie_result["type"] == "movie"
+    assert movie_result["episode"]["id"] == "movie-a"
+
+
+def test_movie_model_accepts_standalone_and_normalizes_empty_show_id():
+    standalone_create = api.MovieCreate(
+        show_id="",
+        title="Standalone",
+        video_url="https://example.test/movie",
+    )
+    standalone = api.Movie(**standalone_create.model_dump())
+    associated = api.Movie(
+        show_id="show-a",
+        title="Associated",
+        video_url="https://example.test/associated",
+    )
+
+    assert standalone_create.show_id is None
+    assert standalone.show_id is None
+    assert associated.show_id == "show-a"
+
+
+def test_movie_list_skips_malformed_records(monkeypatch, caplog):
+    import logging
+
+    movies = FakeCollection([
+        {
+            "id": "movie-valid",
+            "show_id": None,
+            "title": "Valid Movie",
+            "video_url": "https://example.test/valid",
+        },
+        {
+            "id": "movie-malformed",
+            "show_id": None,
+            "video_url": "https://example.test/missing-title",
+        },
+    ])
+    monkeypatch.setattr(api, "db", SimpleNamespace(movies=movies))
+
+    with caplog.at_level(logging.WARNING):
+        result = asyncio.run(
+            api.get_movies(
+                show_id=None,
+                page=1,
+                limit=10,
+                search=None,
+                ids=None,
+            )
+        )
+
+    assert [movie.id for movie in result["items"]] == ["movie-valid"]
+    assert "Skipping malformed movie record" in caplog.text
+    assert "https://" not in caplog.text
 
 
 def test_openapi_documents_page_bounds_and_limit_cap():

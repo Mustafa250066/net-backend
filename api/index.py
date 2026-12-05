@@ -7,7 +7,7 @@ import os
 import logging
 import asyncio
 from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, field_validator, ValidationError
 from typing import Generic, List, Optional, TypeVar, Union
 import uuid
 import re
@@ -112,7 +112,7 @@ class EpisodeCreate(BaseModel):
 class Movie(BaseModel):
     model_config = ConfigDict(extra="ignore")
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    show_id: str
+    show_id: Optional[str] = None
     title: str
     description: Optional[str] = None
     video_url: str
@@ -131,18 +131,30 @@ class MovieCreate(BaseModel):
     thumbnail_url: Optional[str] = None
     poster_url: Optional[str] = None
 
+    @field_validator("show_id", mode="before")
+    @classmethod
+    def normalize_show_id(cls, value):
+        if value is None:
+            return None
+        normalized = str(value).strip()
+        return normalized or None
+
 
 class WatchProgress(BaseModel):
     model_config = ConfigDict(extra="ignore")
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     user_session: str  # For non-logged users, use browser fingerprint or random ID
-    episode_id: str
+    episode_id: Optional[str] = None
+    media_type: str = "episode"
+    media_id: Optional[str] = None
     progress: float  # seconds
     last_watched: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 class WatchProgressUpdate(BaseModel):
     user_session: str
-    episode_id: str
+    episode_id: Optional[str] = None
+    media_type: Optional[str] = None
+    media_id: Optional[str] = None
     progress: float
 
 DEFAULT_PAGE_SIZE = 20
@@ -338,6 +350,26 @@ def slugify(text: str) -> str:
     text = re.sub(r'\-+', '-', text)
     return text
 
+async def find_show_by_id_or_slug(show_id: str):
+    show = await db.shows.find_one({"id": show_id}, {"_id": 0})
+    if show:
+        return show
+    shows = await db.shows.find({}, {"_id": 0}).to_list(1000)
+    for candidate in shows:
+        if slugify(candidate.get("name", "")) == show_id:
+            return candidate
+    return None
+
+async def find_movie_by_id_or_slug(movie_id: str):
+    movie = await db.movies.find_one({"id": movie_id}, {"_id": 0})
+    if movie:
+        return movie
+    movies = await db.movies.find({}, {"_id": 0}).to_list(1000)
+    for candidate in movies:
+        if slugify(candidate.get("title", "")) == movie_id:
+            return candidate
+    return None
+
 @api_router.post("/shows", response_model=Show)
 async def create_show(show: ShowCreate, current_admin: str = Depends(get_current_admin)):
     show_obj = Show(**show.model_dump())
@@ -427,18 +459,90 @@ async def get_catalog(
 
 @api_router.get("/shows/{show_id}", response_model=Show)
 async def get_show(show_id: str):
-    show = await db.shows.find_one({"id": show_id}, {"_id": 0})
-    if not show:
-        shows = await db.shows.find({}, {"_id": 0}).to_list(100000)
-        for s in shows:
-            if slugify(s.get('name', '')) == show_id:
-                show = s
-                break
+    show = await find_show_by_id_or_slug(show_id)
     if not show:
         raise HTTPException(status_code=404, detail="Show not found")
     if isinstance(show['created_at'], str):
         show['created_at'] = datetime.fromisoformat(show['created_at'])
     return show
+
+@api_router.get("/shows/{show_id}/details")
+async def get_show_details(
+    show_id: str,
+    season_id: Optional[str] = Query(None),
+    page: int = Query(1, ge=1),
+    limit: int = Query(10, ge=1, le=MAX_PAGE_SIZE),
+):
+    show = await find_show_by_id_or_slug(show_id)
+    if not show:
+        raise HTTPException(status_code=404, detail="Show not found")
+    if isinstance(show.get("created_at"), str):
+        show["created_at"] = datetime.fromisoformat(show["created_at"])
+
+    seasons_result = await list_collection(
+        db.seasons,
+        {"show_id": show["id"]},
+        page=None,
+        limit=None,
+    )
+    seasons_result.sort(
+        key=lambda season: (
+            season.get("season_number", 0),
+            season.get("id", ""),
+        )
+    )
+
+    active_season = None
+    if season_id:
+        active_season = next(
+            (season for season in seasons_result if season["id"] == season_id),
+            None,
+        )
+    if active_season is None and seasons_result:
+        active_season = seasons_result[0]
+
+    episode_page = {
+        "items": [],
+        "page": page,
+        "limit": limit,
+        "total": 0,
+        "total_pages": 0,
+    }
+    if active_season:
+        episode_result = await list_collection(
+            db.episodes,
+            {"season_id": active_season["id"]},
+            page,
+            limit,
+            None,
+            None,
+        )
+        episode_items = episode_result["items"]
+        episode_items.sort(
+            key=lambda episode: (
+                episode.get("episode_number", 0),
+                episode.get("id", ""),
+            )
+        )
+        episode_page = {
+            **episode_result,
+            "items": [
+                {
+                    key: value
+                    for key, value in episode.items()
+                    if key != "video_url"
+                }
+                for episode in episode_items
+            ],
+        }
+
+    return {
+        "show": show,
+        "seasons": seasons_result,
+        "season_count": len(seasons_result),
+        "active_season": active_season,
+        "episodes": episode_page,
+    }
 
 @api_router.put("/shows/{show_id}", response_model=Show)
 async def update_show(show_id: str, show_update: ShowCreate, current_admin: str = Depends(get_current_admin)):
@@ -633,7 +737,7 @@ async def delete_episode(episode_id: str, current_admin: str = Depends(get_curre
 
 @api_router.post("/movies", response_model=Movie)
 async def create_movie(movie: MovieCreate, current_admin: str = Depends(get_current_admin)):
-    movie_obj = Movie(**movie.model_dump())
+    movie_obj = Movie(**movie.model_dump(exclude_none=False))
     doc = movie_obj.model_dump()
     doc['created_at'] = doc['created_at'].isoformat()
     await db.movies.insert_one(doc)
@@ -685,13 +789,25 @@ async def get_movies(
         if isinstance(movie.get("created_at"), str):
             try:
                 movie["created_at"] = datetime.fromisoformat(movie["created_at"])
-            except ValueError:
-                movie["created_at"] = datetime.utcnow()  # fallback
+            except (TypeError, ValueError):
+                movie["created_at"] = datetime.now(timezone.utc)
+                logger.warning(
+                    "Using fallback created_at for invalid movie record id=%s",
+                    str(movie.get("id", "<missing>"))[:100],
+                )
 
         try:
             movies.append(Movie(**movie))  # validate against Pydantic model
-        except Exception as e:
-            print("Movie parse error:", movie, e)
+        except ValidationError as error:
+            validation_summary = ",".join(
+                f"{'.'.join(str(part) for part in issue.get('loc', ()))}:{issue.get('type', 'invalid')}"
+                for issue in error.errors(include_url=False, include_input=False)
+            )
+            logger.warning(
+                "Skipping malformed movie record id=%s validation_error=%s",
+                str(movie.get("id", "<missing>"))[:100],
+                validation_summary[:300],
+            )
             continue  # skip malformed entries
 
     if is_paginated:
@@ -702,18 +818,54 @@ async def get_movies(
 
 @api_router.get("/movies/{movie_id}", response_model=Movie)
 async def get_movie(movie_id: str):
-    movie = await db.movies.find_one({"id": movie_id}, {"_id": 0})
-    if not movie:
-        movies = await db.movies.find({}, {"_id": 0}).to_list(100000)
-        for m in movies:
-            if slugify(m.get('title', '')) == movie_id:
-                movie = m
-                break
+    movie = await find_movie_by_id_or_slug(movie_id)
     if not movie:
         raise HTTPException(status_code=404, detail="Movie not found")
     if isinstance(movie['created_at'], str):
         movie['created_at'] = datetime.fromisoformat(movie['created_at'])
     return movie
+
+@api_router.get("/movies/{movie_id}/details")
+async def get_movie_details(
+    movie_id: str,
+    page: int = Query(1, ge=1),
+    limit: int = Query(10, ge=1, le=MAX_PAGE_SIZE),
+):
+    movie = await find_movie_by_id_or_slug(movie_id)
+    if not movie:
+        raise HTTPException(status_code=404, detail="Movie not found")
+    if isinstance(movie.get("created_at"), str):
+        movie["created_at"] = datetime.fromisoformat(movie["created_at"])
+
+    show_name = None
+    related = {
+        "items": [],
+        "page": page,
+        "limit": limit,
+        "total": 0,
+        "total_pages": 0,
+    }
+    if movie.get("show_id"):
+        show = await db.shows.find_one(
+            {"id": movie["show_id"]},
+            {"_id": 0},
+        )
+        if show:
+            show_name = show.get("name")
+
+        related_result = await list_collection(
+            db.movies,
+            {"show_id": movie["show_id"], "id": {"$ne": movie["id"]}},
+            page,
+            limit,
+        )
+        related = related_result
+
+    return {
+        "movie": movie,
+        "show_name": show_name,
+        "related_movies": related,
+    }
 
 @api_router.put("/movies/{movie_id}", response_model=Movie)
 async def update_movie(movie_id: str, movie_update: MovieCreate, current_admin: str = Depends(get_current_admin)):
@@ -721,7 +873,10 @@ async def update_movie(movie_id: str, movie_update: MovieCreate, current_admin: 
     if not result:
         raise HTTPException(status_code=404, detail="Movie not found")
     
-    await db.movies.update_one({"id": movie_id}, {"$set": movie_update.model_dump()})
+    await db.movies.update_one(
+        {"id": movie_id},
+        {"$set": movie_update.model_dump(exclude_none=False)},
+    )
     updated_movie = await db.movies.find_one({"id": movie_id}, {"_id": 0})
     if isinstance(updated_movie['created_at'], str):
         updated_movie['created_at'] = datetime.fromisoformat(updated_movie['created_at'])
@@ -734,25 +889,161 @@ async def delete_movie(movie_id: str, current_admin: str = Depends(get_current_a
         raise HTTPException(status_code=404, detail="Movie not found")
     return {"message": "Movie deleted successfully"}
 
+@api_router.get("/player/episode/{show_slug}/{season_episode}")
+async def get_episode_player(
+    show_slug: str,
+    season_episode: str,
+    user_session: Optional[str] = Query(None),
+):
+    match = re.match(r"^(\d+)x(\d+)$", season_episode)
+    if not match:
+        raise HTTPException(status_code=404, detail="Episode not found")
+    season_number = int(match.group(1))
+    episode_number = int(match.group(2))
+
+    show = await find_show_by_id_or_slug(show_slug)
+    if not show:
+        raise HTTPException(status_code=404, detail="Show not found")
+    season = await db.seasons.find_one(
+        {"show_id": show["id"], "season_number": season_number},
+        {"_id": 0},
+    )
+    if not season:
+        raise HTTPException(status_code=404, detail="Season not found")
+    episode = await db.episodes.find_one(
+        {
+            "season_id": season["id"],
+            "episode_number": episode_number,
+        },
+        {"_id": 0},
+    )
+    if not episode:
+        raise HTTPException(status_code=404, detail="Episode not found")
+
+    previous_episode = await (
+        db.episodes.find(
+            {
+                "season_id": season["id"],
+                "episode_number": {"$lt": episode_number},
+            },
+            {"_id": 0, "id": 1, "episode_number": 1, "title": 1},
+        )
+        .sort("episode_number", -1)
+        .limit(1)
+        .to_list(length=1)
+    )
+    next_episode = await (
+        db.episodes.find(
+            {
+                "season_id": season["id"],
+                "episode_number": {"$gt": episode_number},
+            },
+            {"_id": 0, "id": 1, "episode_number": 1, "title": 1},
+        )
+        .sort("episode_number", 1)
+        .limit(1)
+        .to_list(length=1)
+    )
+
+    progress = 0
+    if user_session:
+        progress_record = await db.watch_progress.find_one(
+            {"user_session": user_session, "episode_id": episode["id"]},
+            {"_id": 0, "progress": 1},
+        )
+        if progress_record:
+            progress = progress_record.get("progress", 0)
+
+    return {
+        "type": "episode",
+        "episode": episode,
+        "show": {"id": show["id"], "name": show["name"]},
+        "season": {
+            "id": season["id"],
+            "season_number": season["season_number"],
+            "name": season.get("name"),
+        },
+        "previous_episode": previous_episode[0] if previous_episode else None,
+        "next_episode": next_episode[0] if next_episode else None,
+        "progress": progress,
+    }
+
+@api_router.get("/player/movie/{movie_slug}")
+async def get_movie_player(
+    movie_slug: str,
+    user_session: Optional[str] = Query(None),
+):
+    movie = await find_movie_by_id_or_slug(movie_slug)
+    if not movie:
+        raise HTTPException(status_code=404, detail="Movie not found")
+
+    show_name = None
+    if movie.get("show_id"):
+        show = await db.shows.find_one(
+            {"id": movie["show_id"]},
+            {"_id": 0, "name": 1},
+        )
+        if show:
+            show_name = show.get("name")
+
+    progress = 0
+    if user_session:
+        progress_record = await db.watch_progress.find_one(
+            {
+                "user_session": user_session,
+                "media_type": "movie",
+                "media_id": movie["id"],
+            },
+            {"_id": 0, "progress": 1},
+        )
+        if progress_record:
+            progress = progress_record.get("progress", 0)
+
+    return {
+        "type": "movie",
+        "episode": movie,
+        "show": {"name": show_name} if show_name else None,
+        "season": None,
+        "previous_episode": None,
+        "next_episode": None,
+        "progress": progress,
+    }
+
 # ============ Watch Progress Routes ============
 
 @api_router.post("/watch-progress")
 async def update_watch_progress(progress_data: WatchProgressUpdate):
+    media_type = progress_data.media_type or "episode"
+    media_id = progress_data.media_id or progress_data.episode_id
+    if not media_id:
+        raise HTTPException(status_code=422, detail="media_id or episode_id is required")
     existing = await db.watch_progress.find_one({
         "user_session": progress_data.user_session,
-        "episode_id": progress_data.episode_id
+        "media_type": media_type,
+        "media_id": media_id,
     })
     
     if existing:
         await db.watch_progress.update_one(
-            {"user_session": progress_data.user_session, "episode_id": progress_data.episode_id},
+            {
+                "user_session": progress_data.user_session,
+                "media_type": media_type,
+                "media_id": media_id,
+            },
             {"$set": {
                 "progress": progress_data.progress,
                 "last_watched": datetime.now(timezone.utc).isoformat()
             }}
         )
     else:
-        progress_obj = WatchProgress(**progress_data.model_dump())
+        progress_obj = WatchProgress(
+            **{
+                **progress_data.model_dump(),
+                "episode_id": progress_data.episode_id if media_type == "episode" else None,
+                "media_type": media_type,
+                "media_id": media_id,
+            }
+        )
         doc = progress_obj.model_dump()
         doc['last_watched'] = doc['last_watched'].isoformat()
         await db.watch_progress.insert_one(doc)
