@@ -167,6 +167,7 @@ async def list_collection(
     limit: Optional[int],
     search: Optional[str] = None,
     search_field: Optional[str] = None,
+    sort: Optional[list[tuple[str, int]]] = None,
 ):
     if search and search_field:
         query = {
@@ -182,7 +183,7 @@ async def list_collection(
     total = await collection.count_documents(query)
     items = await (
         collection.find(query, {"_id": 0})
-        .sort("id", 1)
+        .sort(sort or [("id", 1)])
         .skip((page - 1) * limit)
         .limit(limit)
         .to_list(length=limit)
@@ -389,7 +390,15 @@ async def get_shows(
     ids: Optional[List[str]] = None,
 ):
     query = {"id": {"$in": ids}} if ids else {}
-    shows = await list_collection(db.shows, query, page, limit, search, "name")
+    shows = await list_collection(
+        db.shows,
+        query,
+        page,
+        limit,
+        search,
+        "name",
+        [("created_at", -1), ("id", 1)],
+    )
     return normalize_created_at(shows)
 
 @api_router.get(
@@ -608,6 +617,7 @@ async def get_seasons(
         combine_query_filters(query, search_filters),
         page,
         limit,
+        sort=[("created_at", -1), ("id", 1)],
     )
     return normalize_created_at(seasons)
 
@@ -778,7 +788,11 @@ async def get_movies(
         if show_ids:
             search_filters.append({"show_id": {"$in": show_ids}})
     result = await list_collection(
-        db.movies, combine_query_filters(query, search_filters), page, limit
+        db.movies,
+        combine_query_filters(query, search_filters),
+        page,
+        limit,
+        sort=[("created_at", -1), ("id", 1)],
     )
     is_paginated = isinstance(result, dict)
     raw_movies = result["items"] if is_paginated else result

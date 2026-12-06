@@ -134,6 +134,59 @@ def test_shows_are_filtered_and_paginated_with_metadata(monkeypatch):
     assert last_page["total_pages"] == 2
 
 
+def test_paginated_shows_are_newest_first(monkeypatch):
+    shows = [
+        {"id": "show-old", "name": "Older", "created_at": "2024-01-01T00:00:00+00:00"},
+        {"id": "show-new", "name": "Newer", "created_at": "2024-02-01T00:00:00+00:00"},
+    ]
+    monkeypatch.setattr(api, "db", SimpleNamespace(shows=FakeCollection(shows)))
+
+    result = asyncio.run(api.get_shows(page=1, limit=10, search=None))
+
+    assert [show["id"] for show in result["items"]] == ["show-new", "show-old"]
+
+
+def test_paginated_seasons_are_newest_first(monkeypatch):
+    seasons = [
+        {"id": "season-old", "show_id": "show-1", "season_number": 1, "created_at": "2024-01-01T00:00:00+00:00"},
+        {"id": "season-new", "show_id": "show-1", "season_number": 2, "created_at": "2024-02-01T00:00:00+00:00"},
+    ]
+    monkeypatch.setattr(api, "db", SimpleNamespace(seasons=FakeCollection(seasons)))
+
+    result = asyncio.run(
+        api.get_seasons(
+            show_id=None,
+            page=1,
+            limit=10,
+            search=None,
+            ids=None,
+            season_number=None,
+        )
+    )
+
+    assert [season["id"] for season in result["items"]] == ["season-new", "season-old"]
+
+
+def test_paginated_movies_are_newest_first(monkeypatch):
+    movies = [
+        {"id": "movie-old", "title": "Older", "video_url": "https://example.com/older.mp4", "created_at": "2024-01-01T00:00:00+00:00"},
+        {"id": "movie-new", "title": "Newer", "video_url": "https://example.com/newer.mp4", "created_at": "2024-02-01T00:00:00+00:00"},
+    ]
+    monkeypatch.setattr(api, "db", SimpleNamespace(movies=FakeCollection(movies)))
+
+    result = asyncio.run(
+        api.get_movies(
+            show_id=None,
+            page=1,
+            limit=10,
+            search=None,
+            ids=None,
+        )
+    )
+
+    assert [movie.id for movie in result["items"]] == ["movie-new", "movie-old"]
+
+
 def test_empty_collection_returns_empty_page_metadata(monkeypatch):
     monkeypatch.setattr(api, "db", SimpleNamespace(shows=FakeCollection([])))
 
